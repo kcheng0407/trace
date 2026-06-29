@@ -1,6 +1,6 @@
 # TRACE
 
-Code for "TRACE: Time-series Representation with Attention-based Causal Explanation" (ICLR 2026).
+Code for "TRACE: Time-series Retention and Graph-Guided Attention for Clinical Explanations" (ICLR 2027).
 
 ## Setup
 
