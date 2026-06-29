@@ -1,0 +1,16 @@
+*.npy
+*.pth
+*.csv
+*.txt
+!requirements.txt
+!README.md
+__pycache__/
+*.pyc
+logs/
+models/
+data/rawdata/
+data/processed_data/
+data/P12/
+data/P19/
+data/MIMICIII/
+.DS_Store
