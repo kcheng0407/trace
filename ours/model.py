@@ -63,6 +63,9 @@ class RetentionLayer(nn.Module):
         gamma = torch.sigmoid(self.gamma_logit)
         positions = torch.arange(T, device=x.device).float()
         if self.causal:
+            # Historical experiment behavior: this is j - t, so every
+            # retained (j <= t) decay factor is one. Kept for checkpoint
+            # compatibility; see REPRODUCIBILITY.md before changing it.
             diff = (positions.unsqueeze(0) - positions.unsqueeze(1)).clamp(min=0)
         else:
             diff = (positions.unsqueeze(0) - positions.unsqueeze(1)).abs()
@@ -159,8 +162,8 @@ class Model(nn.Module):
                  aux_branch='step1'):
         num_heads = int(_env('TRACE_HEADS', '8'))
         num_layers = int(_env('TRACE_LAYERS', '2'))
-        no_softmax = _env_bool('TRACE_NO_SOFTMAX')
-        use_ffn = _env_bool('TRACE_FFN')
+        no_softmax = _env_bool('TRACE_NO_SOFTMAX', default=True)
+        use_ffn = _env_bool('TRACE_FFN', default=True)
 
         super().__init__()
         self.device = device
@@ -202,7 +205,7 @@ class Model(nn.Module):
         self.aux_head = None
 
     def _get_encoded_arr(self, arr, mask, time, static=None):
-        zero_delta_time = torch.zeros(arr.size(0), 1, device=self.device)
+        zero_delta_time = arr.new_zeros(arr.size(0), 1)
         temp_time = time.permute(1, 0)
         delta_ts = (temp_time[:, 1:] - temp_time[:, :-1]).to(self.device)
         delta_ts = torch.cat([zero_delta_time, delta_ts], dim=1)
@@ -331,7 +334,7 @@ class TimeLagAttentionLayer(nn.Module):
 
     def forward(self, x):
         B, L, V, D = x.size()
-        weighted_values = torch.zeros(B, V, L, D).to(x.device)
+        weighted_values = x.new_zeros(B, V, L, D)
         attention_weights = []
         for i in range(V):
             q = self.query[i](x[:, :, i, :])

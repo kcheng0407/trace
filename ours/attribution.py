@@ -1,10 +1,22 @@
+"""TRACE contributions on the imputed-input value path.
+
+C already includes the input product: logit = C.sum((1, 2)) + bias.
+Attention/retention maps are frozen; normalization affine intercepts and
+mask-path terms are accumulated independently by the default public API.
+"""
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+if __package__:
+    from .model import impute_using_input_decay
+else:
+    from model import impute_using_input_decay
+
 
 def _relu_effective_slope(z):
-    return (z > 0).float()
+    return (z > 0).to(z.dtype)
 
 
 def _gelu_effective_slope(z):
@@ -18,68 +30,103 @@ def _gelu_effective_slope(z):
 
 
 def _layernorm_jacobian(x, norm_layer):
+    """Compute LayerNorm Jacobian matrix for input x.
+
+    LayerNorm(x)_i = γ_i · (x_i - μ) / σ + β_i
+    Jacobian J[i,j] = γ_i/σ · (δ_{ij} - 1/d - x̂_i·x̂_j/d)
+    where x̂ = (x - μ)/σ
+
+    Args:
+        x: [..., D] input tensor (last dim is normalized)
+        norm_layer: nn.LayerNorm module
+    Returns:
+        J: [..., D, D] Jacobian matrix
+    """
     D = x.shape[-1]
     mu = x.mean(dim=-1, keepdim=True)
     var = x.var(dim=-1, keepdim=True, unbiased=False)
     sigma = (var + norm_layer.eps).sqrt()
-    x_hat = (x - mu) / sigma
-    gamma = norm_layer.weight
+    x_hat = (x - mu) / sigma  # [..., D]
+    gamma = norm_layer.weight  # [D]
 
-    eye = torch.eye(D, device=x.device)
-    x_hat_outer = x_hat.unsqueeze(-1) * x_hat.unsqueeze(-2)
+    # First matrix axis is output; second is input.
+    eye = torch.eye(D, device=x.device, dtype=x.dtype)  # [D, D]
+    x_hat_outer = x_hat.unsqueeze(-1) * x_hat.unsqueeze(-2)  # [..., D, D]
 
-    J = (eye - 1.0 / D - x_hat_outer / D)
-    gamma_over_sigma = (gamma / sigma)
-    J = J * gamma_over_sigma.unsqueeze(-2)
+    J = (eye - 1.0 / D - x_hat_outer / D)  # [..., D, D]
+    # Scale rows by gamma/sigma: J[..., h, i] = gamma[h]/sigma * Sym[h, i]
+    # (out_h = gamma_h * x_hat_h + beta_h  =>  d out_h / d x_i carries gamma_h,
+    #  i.e. the OUTPUT index h, not the input index i.)
+    gamma_over_sigma = (gamma / sigma)  # [..., D]
+    J = J * gamma_over_sigma.unsqueeze(-1)  # scale output (row) dim
 
     return J
 
 
-def _groupnorm_jacobian(x, norm_layer):
-    num_groups = norm_layer.num_groups
-    C = x.shape[-1]
-    group_size = C // num_groups
+def _groupnorm_stats(x, norm_layer):
+    """Shared stats for GroupNorm as used in the model: x is [B, T, C] and the
+    model applies GN on x.transpose(-1,-2) = [B, C, T], so the statistics pool
+    over (group_size x T) elements per (batch, group) — they COUPLE time steps.
+    Returns (x_hat, sigma, G, S) with x viewed as [B, T, G, S]."""
+    B, T, C = x.shape
+    G = norm_layer.num_groups
+    S = C // G
+    xg = x.reshape(B, T, G, S)
+    mu = xg.mean(dim=(1, 3), keepdim=True)                        # [B,1,G,1]
+    var = xg.var(dim=(1, 3), keepdim=True, unbiased=False)
+    sigma = (var + norm_layer.eps).sqrt()
+    x_hat = (xg - mu) / sigma
+    return x_hat, sigma, G, S
 
-    orig_shape = x.shape
-    x_grouped = x.reshape(*orig_shape[:-1], num_groups, group_size)
+def _groupnorm_vjp(g, x, norm_layer):
+    """Exact vector-Jacobian product for the model's GroupNorm usage.
 
-    J_full = torch.zeros(*orig_shape[:-1], C, C, device=x.device)
-    gamma = norm_layer.weight
+    g, x: [B, T, C] (attribution layout; model transposes to [B, C, T]).
+    g_in[c',t'] = sum_{c,t} g[c,t] * dGN[c,t]/dx[c',t'], computed in closed form:
+        u = g * gamma ;  g_in = (u - mean_g(u) - x_hat * mean_g(u * x_hat)) / sigma
+    where mean_g pools over (T x group_size), matching the forward statistics.
+    """
+    x_hat, sigma, G, S = _groupnorm_stats(x, norm_layer)
+    B, T, C = x.shape
+    gamma = norm_layer.weight.reshape(G, S)
+    u = g.reshape(B, T, G, S) * gamma
+    u_mean = u.mean(dim=(1, 3), keepdim=True)
+    ux_mean = (u * x_hat).mean(dim=(1, 3), keepdim=True)
+    g_in = (u - u_mean - x_hat * ux_mean) / sigma
+    return g_in.reshape(B, T, C)
 
-    for g in range(num_groups):
-        start = g * group_size
-        end = start + group_size
-        x_g = x_grouped[..., g, :]
+def _groupnorm_jvp(v, x, norm_layer):
+    """Exact Jacobian-vector product (forward-mode) for the same GN usage.
+    Used to recover the affine intercept: GN(x0) - J . x0."""
+    x_hat, sigma, G, S = _groupnorm_stats(x, norm_layer)
+    B, T, C = x.shape
+    gamma = norm_layer.weight.reshape(G, S)
+    vg = v.reshape(B, T, G, S)
+    v_mean = vg.mean(dim=(1, 3), keepdim=True)
+    vx_mean = (vg * x_hat).mean(dim=(1, 3), keepdim=True)
+    out = gamma * (vg - v_mean - x_hat * vx_mean) / sigma
+    return out.reshape(B, T, C)
 
-        mu = x_g.mean(dim=-1, keepdim=True)
-        var = x_g.var(dim=-1, keepdim=True, unbiased=False)
-        sigma = (var + norm_layer.eps).sqrt()
-        x_hat = (x_g - mu) / sigma
-
-        gamma_g = gamma[start:end]
-
-        eye = torch.eye(group_size, device=x.device)
-        x_hat_outer = x_hat.unsqueeze(-1) * x_hat.unsqueeze(-2)
-
-        J_block = (eye - 1.0 / group_size - x_hat_outer / group_size)
-        gamma_over_sigma = gamma_g / sigma
-        J_block = J_block * gamma_over_sigma.unsqueeze(-2)
-
-        J_full[..., start:end, start:end] = J_block
-
-    return J_full
+def _layernorm_jvp(v, x, norm_layer):
+    """Exact JVP for per-position LayerNorm (last-dim stats)."""
+    mu = x.mean(dim=-1, keepdim=True)
+    var = x.var(dim=-1, keepdim=True, unbiased=False)
+    sigma = (var + norm_layer.eps).sqrt()
+    x_hat = (x - mu) / sigma
+    v_mean = v.mean(dim=-1, keepdim=True)
+    vx_mean = (v * x_hat).mean(dim=-1, keepdim=True)
+    return norm_layer.weight * (v - v_mean - x_hat * vx_mean) / sigma
 
 
 def _forward_with_cache(model, arr, mask, time, static=None):
     cache = {}
     device = model.device
 
-    zero_delta_time = torch.zeros(arr.size(0), 1, device=device)
+    zero_delta_time = arr.new_zeros(arr.size(0), 1)
     temp_time = time.permute(1, 0)
     delta_ts = (temp_time[:, 1:] - temp_time[:, :-1]).to(device)
     delta_ts = torch.cat([zero_delta_time, delta_ts], dim=1)
 
-    from model import impute_using_input_decay
     x_tilde = impute_using_input_decay(
         arr, delta_ts.unsqueeze(2), mask,
         model.w_input_decay, model.b_input_decay, device)
@@ -122,7 +169,7 @@ def _forward_with_cache(model, arr, mask, time, static=None):
     windows_reshaped = windows.reshape(B_new, win, N, d_feat)
 
     tla_weights_list = []
-    tla_values = torch.zeros(B_new, N, win, d_feat, device=device)
+    tla_values = arr.new_zeros(B_new, N, win, d_feat)
     for i in range(N):
         q = model.attention.query[i](windows_reshaped[:, :, i, :])
         k = model.attention.key[i](windows_reshaped[:, :, i, :])
@@ -201,6 +248,7 @@ def _forward_with_cache(model, arr, mask, time, static=None):
 
         gamma = torch.sigmoid(layer.gamma_logit)
         positions = torch.arange(Tret, device=device).float()
+        # Mirror the model forward exactly (uniform causal weighting); see REPRODUCIBILITY.md.
         diff = (positions.unsqueeze(0) - positions.unsqueeze(1)).clamp(min=0)
         D_matrix = gamma.view(-1, 1, 1) ** diff.unsqueeze(0)
 
@@ -362,45 +410,70 @@ def _backprop_ffn(model, layer_idx, layer_cache, g):
 
 
 def _backprop_retention_layer(layer, layer_cache, g):
+    """Backprop through a single RetentionLayer.
+
+    Forward:
+        x_normed = LN(x_in)
+        Q, K, V = projections(x_normed) → multi-head
+        scores = (QK^T / √d) * D   (no softmax, causal; D is the input-independent causal weighting)
+        output = GroupNorm(scores · V)
+        output = output_proj(output)
+        x_out = x_in + output   (residual)
+
+    Backward applies the full cross-time GroupNorm VJP first, then R^T
+    within each head, Wv, and the per-position LayerNorm Jacobian. The
+    residual contributes g directly. GroupNorm couples time positions even
+    when R is lower triangular; it cannot be represented by a local J_GN[t].
+    """
     B, T, H = layer_cache['input'].shape
     n_heads = layer.num_heads
     d_head = layer.head_dim
     device = g.device
 
-    ret_weights = layer_cache['ret_weights']
+    ret_weights = layer_cache['ret_weights']  # [B, n_heads, T, T]
     x_input = layer_cache['input']
 
-    Wv = layer.value.weight
-    W_out = layer.output_proj.weight
+    Wv = layer.value.weight    # [H, H]
+    W_out = layer.output_proj.weight  # [H, H]
 
+    # LayerNorm Jacobian
+    J_ln = _layernorm_jacobian(x_input, layer.norm)  # [B, T, H, H]
+
+    # Wv split into heads: [n_heads, d_head, H]
+    Wv_heads = Wv.reshape(n_heads, d_head, H)
+
+    # Step 1: g → W_out^T → GroupNorm VJP
+    # NOTE: the model applies GN on [B, H, T], so its statistics pool over
+    # (group_size × T) and the Jacobian couples time steps. A per-timestep
+    # [H, H] Jacobian cannot represent this — use the exact closed-form VJP.
+    g_proj = g @ W_out  # [B, T, H]
     if layer.no_softmax:
         pre_gn = layer_cache['pre_groupnorm']
         if layer.use_rmsnorm:
             J_gn = _layernorm_jacobian(pre_gn, layer.retention_norm)
+            g_proj = torch.einsum('bth,bthi->bti', g_proj, J_gn)
         else:
-            J_gn = _groupnorm_jacobian(pre_gn, layer.retention_norm)
-    else:
-        J_gn = torch.eye(H, device=device).unsqueeze(0).unsqueeze(0).expand(B, T, -1, -1)
+            g_proj = _groupnorm_vjp(g_proj, pre_gn, layer.retention_norm)
 
-    J_ln = _layernorm_jacobian(x_input, layer.norm)
-
-    Wv_heads = Wv.reshape(n_heads, d_head, H)
-
-    g_proj = g @ W_out
-    g_proj = torch.einsum('bth,bthi->bti', g_proj, J_gn)
-
+    # Step 2: Split into heads [B, n_heads, T, d_head]
     g_proj_heads = g_proj.reshape(B, T, n_heads, d_head).permute(0, 2, 1, 3)
 
+    # Step 3: R^T @ g_proj_heads (retention-weighted temporal aggregation)
+    # ret_weights[b,h,t,j] = R_{t,j}^h
+    # g_attn[j] = Σ_{t≥j} R_{t,j} · g_proj[t]  =  R^T @ g_proj
     g_attn_heads = torch.matmul(
-        ret_weights.transpose(-2, -1),
-        g_proj_heads
-    )
+        ret_weights.transpose(-2, -1),  # [B, n_heads, T(j), T(t)]
+        g_proj_heads                     # [B, n_heads, T(t), d_head]
+    )  # [B, n_heads, T(j), d_head]
 
+    # Step 4: Wv per head → sum over heads
     g_attn = torch.einsum('bhjd,hdH->bhjH', g_attn_heads, Wv_heads)
-    g_attn = g_attn.sum(dim=1)
+    g_attn = g_attn.sum(dim=1)  # [B, T, H]
 
-    g_attn = torch.einsum('bth,bthi->bti', g_attn, J_ln)
+    # Step 5: J_LN
+    g_attn = torch.einsum('bth,bthi->bti', g_attn, J_ln)  # [B, T, H]
 
+    # Residual + attention
     return g + g_attn
 
 
@@ -446,7 +519,7 @@ def _backprop_timelag_attn(model, cache, g):
     tla_weights = cache['tla_weights']
     g_flat = g.reshape(B * T_prime, N, D)
 
-    g_encoded = torch.zeros(B, T, N, D, device=device)
+    g_encoded = g.new_zeros(B, T, N, D)
 
     for k in range(N):
         Wv_k = model.attention.value[k].weight
@@ -466,7 +539,7 @@ def _backprop_timelag_attn(model, cache, g):
 def _backprop_encoder(model, cache, g):
     B, T, N, D = g.shape
     encoder_pre_relu = cache['encoder_pre_relu']
-    g_input = torch.zeros(B, T, N, device=g.device)
+    g_input = g.new_zeros(B, T, N)
 
     for k in range(N):
         W1 = model.encoder[k][0].weight
@@ -485,16 +558,195 @@ def _backprop_decay(model, cache, g, arr):
     return g * x_tilde
 
 
-def exact_decomposition(model, arr, mask, time, static=None, verbose=False):
-    """Compute exact decomposition attribution.
+def _independent_bias_decomposition(model, arr, mask, time, static=None):
+    """One backward sweep with an independently accumulated affine intercept.
+
+    Returns C [B,T,N], bias [B], logit [B]. Bias is not logit - sum(C).
+    """
+
+    model.eval()
+    with torch.no_grad():
+        cache = _forward_with_cache(model, arr, mask, time, static)
+        y_hat = cache['y_hat']
+        B = y_hat.shape[0]
+        T_prime = cache['T_prime']
+        bias = y_hat.new_zeros(B)
+
+        # ---- Step 7: classifier  y = W2 (S . (W1 x + b1)) + b2 ----------
+        cls = model.classifier
+        W1c, b1c = cls[0].weight, cls[0].bias
+        W2c, b2c = cls[2].weight, cls[2].bias
+        relu_mask = _relu_effective_slope(cache['cls_pre_relu'])   # [B,H]
+        bias += b2c.squeeze()                                       # scalar
+        cov_h1 = W2c * relu_mask                                    # [B,H]
+        bias += cov_h1 @ b1c
+        g = cov_h1 @ W1c                                            # [B,H]
+
+        # ---- Step 6: temporal attention ---------------------------------
+        ta = model.t_attention
+        Wv_ta, bv_ta = ta.value.weight, ta.value.bias
+        ta_weights = cache['ta_weights']                            # [B,T',T']
+        alpha_sum = ta_weights.sum(dim=1)                           # [B,T']
+        H = g.shape[-1]
+        pe_ta = ta.position_encoding().expand(1, T_prime, H).reshape(T_prime, H)
+        const_V = pe_ta @ Wv_ta.T + bv_ta                           # [T',H]
+        cov_V = g.unsqueeze(1) * alpha_sum.unsqueeze(-1)            # [B,T',H]
+        bias += torch.einsum('bjh,jh->b', cov_V, const_V)
+        g_temporal = (g @ Wv_ta).unsqueeze(1) * alpha_sum.unsqueeze(-1)
+
+        # ---- final LayerNorm --------------------------------------------
+        fn = model.predictor.final_norm
+        x0 = cache['ret_pre_final_norm']
+        c_fin = fn(x0) - _layernorm_jvp(x0, x0, fn)
+        bias += torch.einsum('bth,bth->b', g_temporal, c_fin)
+        J_fin = _layernorm_jacobian(x0, fn)
+        g = torch.einsum('bth,bthi->bti', g_temporal, J_fin)
+
+        # ---- Step 5: retention layers (reverse) -------------------------
+        ret_caches = cache['ret_caches']
+        for li in range(len(ret_caches) - 1, -1, -1):
+            lc = ret_caches[li]
+            layer = model.predictor.layers[li]
+
+            if model.predictor.use_ffn:
+                ffn = model.predictor.ffn_layers[li]
+                W1f, b1f = ffn.ffn[0].weight, ffn.ffn[0].bias
+                W2f, b2f = ffn.ffn[2].weight, ffn.ffn[2].bias
+                bias += torch.einsum('bth,h->b', g, b2f)
+                slope = _gelu_effective_slope(lc['ffn_pre_act'])
+                cov_h = (g @ W2f) * slope
+                bias += torch.einsum('btf,f->b', cov_h, b1f)
+                cov_normed = cov_h @ W1f                            # [B,T,H]
+                x0f = lc['output']
+                c_lnf = ffn.norm(x0f) - _layernorm_jvp(x0f, x0f, ffn.norm)
+                bias += torch.einsum('bth,bth->b', cov_normed, c_lnf)
+                J_lnf = _layernorm_jacobian(x0f, ffn.norm)
+                g = g + torch.einsum('bth,bthi->bti', cov_normed, J_lnf)
+
+            n_heads, d_head = layer.num_heads, layer.head_dim
+            Wv, bv = layer.value.weight, layer.value.bias
+            Wo, bo = layer.output_proj.weight, layer.output_proj.bias
+            bias += torch.einsum('bth,h->b', g, bo)
+            cov_gn_out = g @ Wo                                     # [B,T,H]
+            if layer.no_softmax:
+                pre_gn = lc['pre_groupnorm']
+                gnorm = layer.retention_norm
+                gn_fwd = gnorm(pre_gn.transpose(-1, -2)).transpose(-1, -2)
+                c_gn = gn_fwd - _groupnorm_jvp(pre_gn, pre_gn, gnorm)
+                bias += torch.einsum('bth,bth->b', cov_gn_out, c_gn)
+                g_proj = _groupnorm_vjp(cov_gn_out, pre_gn, gnorm)
+            else:
+                g_proj = cov_gn_out
+
+            Bb, T, Hh = g_proj.shape
+            g_proj_heads = g_proj.reshape(Bb, T, n_heads, d_head).permute(0, 2, 1, 3)
+            R = lc['ret_weights']                                   # [B,nh,T,T]
+            g_attn_heads = torch.matmul(R.transpose(-2, -1), g_proj_heads)
+
+            x0l = lc['input']
+            c_lnl = layer.norm(x0l) - _layernorm_jvp(x0l, x0l, layer.norm)
+            const_V = c_lnl @ Wv.T + bv                             # [B,T,H]
+            const_V_heads = const_V.reshape(Bb, T, n_heads, d_head).permute(0, 2, 1, 3)
+            bias += torch.einsum('bhtd,bhtd->b', g_attn_heads, const_V_heads)
+
+            Wv_heads = Wv.reshape(n_heads, d_head, Hh)
+            g_attn = torch.einsum('bhjd,hdH->bhjH', g_attn_heads, Wv_heads).sum(dim=1)
+            J_lnl = _layernorm_jacobian(x0l, layer.norm)
+            g_attn = torch.einsum('bth,bthi->bti', g_attn, J_lnl)
+            g = g + g_attn
+
+        # ---- Step 4b: predictor projection ------------------------------
+        bias += torch.einsum('bth,h->b', g, model.predictor_proj.bias)
+        g = g @ model.predictor_proj.weight                         # [B,T',D]
+
+        # ---- Step 4a: signal attention ----------------------------------
+        sa = model.aggregator
+        Wv_sa, bv_sa = sa.value.weight, sa.value.bias
+        sa_w = cache['sa_weights']                                  # [B,T',N,N]
+        N = sa_w.shape[2]
+        d_feat = Wv_sa.shape[0]
+        BL = B * T_prime
+        alpha_sum_bl = sa_w.reshape(BL, N, N).sum(dim=1)            # [BL,N]
+        pe_sig = sa.position_encoding()                             # [N,D]
+        pe_expand = pe_sig.unsqueeze(-1).expand(B, N, d_feat, T_prime)
+        pe_bl = pe_expand.permute(0, 1, 3, 2).reshape(BL, N, d_feat)  # same
+        const_V_bl = pe_bl @ Wv_sa.T + bv_sa                        # [BL,N,D]
+        g_bl = g.reshape(BL, d_feat)
+        cov_V_bl = g_bl.unsqueeze(1) * alpha_sum_bl.unsqueeze(-1)   # [BL,N,D]
+        bias += torch.einsum('bnd,bnd->b', cov_V_bl, const_V_bl).reshape(B, T_prime).sum(dim=1)
+        g = _backprop_signal_attn(model, cache, g)                  # [B,T',N,D]
+
+        # ---- Step 3: message passing (no additive constant) -------------
+        g = _backprop_message_passing(model, cache, g)
+
+        # ---- Step 2: time-lag attention ---------------------------------
+        win = cache['win']
+        tla_weights = cache['tla_weights']                          # [B*T',win,win,N]
+        pe_tl = model.positional_encoding().reshape(-1, d_feat)[:win]
+        g_flat = g.reshape(B * T_prime, N, d_feat)
+        for k in range(N):
+            Wv_k = model.attention.value[k].weight
+            bv_k = model.attention.value[k].bias
+            beta_sum_k = tla_weights[:, :, :, k].sum(dim=1)         # [B*T',win]
+            cov_V = g_flat[:, k, :].unsqueeze(1) * beta_sum_k.unsqueeze(-1)
+            const_V = pe_tl @ Wv_k.T + bv_k                          # [win,D]
+            bias += torch.einsum('bwd,wd->b', cov_V, const_V).reshape(B, T_prime).sum(dim=1)
+        g = _backprop_timelag_attn(model, cache, g)                 # [B,T,N,D]
+
+        # ---- Step 1: per-variable encoder -------------------------------
+        Tfull = g.shape[1]
+        for k in range(N):
+            W1e, b1e = model.encoder[k][0].weight, model.encoder[k][0].bias
+            W2e, b2e = model.encoder[k][2].weight, model.encoder[k][2].bias
+            S = _relu_effective_slope(cache['encoder_pre_relu'][k])  # [B*T,D]
+            m_bt = cache['mask'][:, :, k].reshape(-1, 1)             # [B*T,1]
+            inner = S * (W1e[:, 1].unsqueeze(0) * m_bt + b1e.unsqueeze(0))
+            c_e = inner @ W2e.T + b2e                                # [B*T,D]
+            cov_e = g[:, :, k, :].reshape(B * Tfull, -1)
+            bias += (cov_e * c_e).sum(dim=-1).reshape(B, Tfull).sum(dim=1)
+        g_input = _backprop_encoder(model, cache, g)                # [B,T,N]
+
+        # ---- final attribution ------------------------------------------
+        C = g_input * cache['x_tilde']
+        return C, bias, y_hat
+
+
+def exact_decomposition(model, arr, mask, time, static=None, verbose=False,
+                        *, bias_mode='independent'):
+    """Compute signed logit contributions on the imputed-input value path.
 
     Returns:
-        C: [B, T, N] contribution coefficients
-        bias: [B] scalar bias term
-        y_hat: [B] model predictions (logits)
+        C: [B, T, N], already multiplied by x_tilde.
+        bias: [B], including layer/PE/mask terms and normalization intercepts.
+        logit: [B], before sigmoid.
 
-    Invariant: y_hat == C.sum(dim=(1,2)) + bias  (to machine precision)
+    By default bias is accumulated independently, so the completeness check
+    is falsifiable. bias_mode='residual' preserves the previous faster API's
+    bias convention, but then equality holds by construction and cannot
+    validate the attribution operators. Both modes return the same C.
     """
+    if bias_mode not in {'independent', 'residual'}:
+        raise ValueError("bias_mode must be 'independent' or 'residual'")
+    for layer in model.predictor.layers:
+        if not layer.causal or layer.use_gate or layer.use_rmsnorm:
+            raise NotImplementedError(
+                "Exact attribution supports causal, ungated retention with "
+                "GroupNorm (or the softmax ablation), not RMSNorm.")
+    if model.predictor.use_ffn and any(f.use_swiglu for f in model.predictor.ffn_layers):
+        raise NotImplementedError("SwiGLU exact decomposition is not implemented")
+    if bias_mode == 'independent':
+        result = _independent_bias_decomposition(model, arr, mask, time, static)
+    else:
+        result = _residual_bias_decomposition(model, arr, mask, time, static)
+    if verbose:
+        C, bias, logit = result
+        error = (C.sum(dim=(1, 2)) + bias - logit).abs().max()
+        print(f"Completeness max absolute gap ({bias_mode} bias): {error.item():.2e}")
+    return result
+
+
+def _residual_bias_decomposition(model, arr, mask, time, static=None):
+    """Compatibility path; residual bias is not a correctness check."""
     model.eval()
     with torch.no_grad():
         cache = _forward_with_cache(model, arr, mask, time, static)
@@ -512,11 +764,6 @@ def exact_decomposition(model, arr, mask, time, static=None, verbose=False):
 
         C_sum = C.sum(dim=(1, 2))
         bias = y_hat - C_sum
-
-        if verbose:
-            recon = C_sum + bias
-            error = (recon - y_hat).abs()
-            print(f"Reconstruction error: {error.max().item():.2e}")
 
         return C, bias, y_hat
 

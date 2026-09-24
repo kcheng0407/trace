@@ -1,5 +1,7 @@
 *.npy
+*.npz
 *.pth
+*.pt
 *.csv
 *.txt
 !requirements.txt
@@ -8,6 +10,7 @@ __pycache__/
 *.pyc
 logs/
 models/
+experiments/
 data/rawdata/
 data/processed_data/
 data/P12/

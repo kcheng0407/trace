@@ -1,0 +1,54 @@
+{
+  "date": "2026-09-24",
+  "checks": "Small numerical and checkpoint-compatibility diagnostics; no training or benchmark rerun.",
+  "paper_reference_sha256": {
+    "ours/model.py": "e52a91d48ae0793641c89ae90dba258ad4e6fa669aed94cdb2084961406d3e31",
+    "ours/attribution.py": "d39635f9a3b16c4e35d5f764cb8fec01b2e8664d2af51a01f5ae55b86554d517",
+    "ours/verify_completeness.py": "6a6a9df6dc57e22fd7a2bb8624db2c81f71ce6eaa34c520d045561946c27bfde"
+  },
+  "checkpoint_comparison": {
+    "P12": {
+      "dtype": "torch.float32",
+      "max_absolute_gap": 2.0742416381835938e-05,
+      "mean_absolute_gap": 1.609325408935547e-05,
+      "max_cached_forward_error": 0.0,
+      "passed": true,
+      "forward_difference_from_paper": 0.0,
+      "contribution_difference_from_paper": 0.0
+    },
+    "P19": {
+      "dtype": "torch.float32",
+      "max_absolute_gap": 5.245208740234375e-06,
+      "mean_absolute_gap": 2.6226043701171875e-06,
+      "max_cached_forward_error": 0.0,
+      "passed": true,
+      "forward_difference_from_paper": 0.0,
+      "contribution_difference_from_paper": 0.0
+    }
+  },
+  "known_decay_diagnostic": {
+    "gamma_logit_gradient_max_abs": 0.0,
+    "output_change_after_gamma_logit_plus_5": 0.0
+  },
+  "figure_sha256": {
+    "P12_correlation.pdf": "f9e5c063bc37821761f0e2bb1e9cb8b88eeac2e1a93b3b4e2ed4460b3a6ab478",
+    "P12_starvation.pdf": "cafc000209dd878ee5bf654902086db88e6e025dad493808d4718a512a91cfbc",
+    "P19_correlation.pdf": "04c50b1262637937482c5509e2951bd926063d88365d0078f54e8b3e1252319f",
+    "P19_starvation.pdf": "33d986e32d5981ff154cf8481dd59ef5864622680ed31d51bbc3f1231748b26e",
+    "case_studies.pdf": "32577b937e76454fcf33955522796392b1d39527f1fd8d49cb3b3d5d30537bea",
+    "trace_architecture.pdf": "4fa1361bc3b3c57c92c6e68f62fd87cdd6026fc5f1254409e2c803ad0f44e4ed"
+  },
+  "unit_tests": {
+    "command": "python3 -m unittest discover -s tests -v",
+    "passed": 9,
+    "failed": 0
+  },
+  "checkpoint_check_scope": {
+    "seed": 100,
+    "cached_inputs_per_dataset": 2,
+    "state_dict_loading": "strict",
+    "completeness_float32_rtol": 1e-05,
+    "completeness_float32_atol": 1e-05,
+    "criterion": "abs(reconstructed - forward) <= atol + rtol * abs(forward)"
+  }
+}

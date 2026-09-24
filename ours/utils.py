@@ -22,10 +22,11 @@ def _data_dir():
 
 def load_data(data):
     base = _data_dir()
-    proc_path = os.path.join(base, data)
-    if not os.path.exists(proc_path):
+    candidates = [os.path.join(base, data, 'tsdict_list.npy'),
+                  os.path.join(base, 'processed_data', data, 'tsdict_list.npy')]
+    cached = next((path for path in candidates if os.path.isfile(path)), None)
+    if cached is None:
         raw_path = os.path.join(base, 'rawdata', data)
-        os.makedirs(proc_path, exist_ok=True)
         process_func = {
             'P12': process_p12data,
             'P19': process_p19data,
@@ -33,14 +34,18 @@ def load_data(data):
         }[data]
         processed_data = process_func(raw_path)
     else:
-        processed_data = np.load(os.path.join(proc_path, 'tsdict_list.npy'), allow_pickle=True)
+        processed_data = np.load(cached, allow_pickle=True)
 
     processed_data = z_score_normalize(processed_data)
     return processed_data
 
 
 def load_data_params(data):
-    return np.load(os.path.join(_data_dir(), data, 'ts_params.npy'), allow_pickle=True)
+    for path in [os.path.join(_data_dir(), data, 'ts_params.npy'),
+                 os.path.join(_data_dir(), 'processed_data', data, 'ts_params.npy')]:
+        if os.path.isfile(path):
+            return np.load(path, allow_pickle=True)
+    raise FileNotFoundError(f'No ts_params.npy for {data}; preprocess that dataset first.')
 
 
 def get_data_split(data):

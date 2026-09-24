@@ -1,6 +1,14 @@
 import os
 import re
+from pathlib import Path
 from data.preprocess_mimic_iii import *
+
+
+def _processed_path(dataset, filename):
+    """Preprocessing output is rooted at this repository, not the shell cwd."""
+    folder = Path(__file__).resolve().parent / 'processed_data' / dataset
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder / filename
 
 def extract_unq_params_p12(path):
     cnt = 0
@@ -52,7 +60,7 @@ def extract_ts_data_p12(path, param_list):
 def transform_p12data(plist, path):
     extended_static_list = ['Age', 'Gender=0', 'Gender=1', 'Height', 'ICUType=1', 'ICUType=2', 'ICUType=3', 'ICUType=4',
                             'Weight']
-    np.save('./data/processed_data/P12/extended_static_params.npy', extended_static_list)
+    np.save(_processed_path('P12', 'extended_static_params.npy'), extended_static_list)
     df_outcomes_a = pd.read_csv(path + '/Outcomes-a.txt', sep=",", header=0,
                                 names=["RecordID", "SAPS-I", "SOFA", "Length_of_stay", "Survival",
                                        "In-hospital_death"])
@@ -80,7 +88,7 @@ def transform_p12data(plist, path):
     tsdict_list = []
     max_tmins = 48 * 60
     max_len = 215
-    ts_params = np.load('./data/processed_data/P12/ts_params.npy')
+    ts_params = np.load(_processed_path('P12', 'ts_params.npy'))
     num_params = len(ts_params)
     for ind in range(len(plist)):
         ID = plist[ind]['id']
@@ -144,9 +152,9 @@ def transform_p12data(plist, path):
             arr_outcomes = np.delete(arr_outcomes, i, axis=0)
             n -= 1
         i += 1
-    np.save('./data/processed_data/P12/outcomes.npy', arr_outcomes)
+    np.save(_processed_path('P12', 'outcomes.npy'), arr_outcomes)
     print('outcomes.npy saved')
-    np.save('./data/processed_data/P12/tsdict_list.npy', tsdict_list)
+    np.save(_processed_path('P12', 'tsdict_list.npy'), tsdict_list)
     return tsdict_list
 
 def process_p12data(path):
@@ -156,7 +164,7 @@ def process_p12data(path):
     param_list = param_list_a + param_list_b + param_list_c
     param_list = list(np.unique(param_list))
     static_param_list = ['Age', 'Gender', 'Height', 'ICUType', 'Weight']
-    np.save('./data/processed_data/P12/static_params.npy', static_param_list)
+    np.save(_processed_path('P12', 'static_params.npy'), static_param_list)
     param_list.remove("Gender")
     param_list.remove("Height")
     param_list.remove("Weight")
@@ -165,7 +173,7 @@ def process_p12data(path):
 
     print("Parameters: ", param_list)
     print("Number of total parameters:", len(param_list))
-    np.save('./data/processed_data/P12/ts_params.npy', param_list)
+    np.save(_processed_path('P12', 'ts_params.npy'), param_list)
     print('ts_params.npy: the names of 36 variables')
 
     p_list_a = extract_ts_data_p12(path+'/set-a/', param_list)
@@ -194,9 +202,9 @@ def process_p19data(path):
             params_all = list(df_temp.columns)
             print('params_all:', params_all)
             static_param_list = ['Age', 'Gender', 'Unit1', 'Unit2', 'HospAdmTime']
-            np.save('./data/processed_data/P19/static_params.npy', static_param_list)
+            np.save(_processed_path('P19', 'static_params.npy'), static_param_list)
             extended_static_list = ['Age', 'Gender=0','Gender=1', 'Unit1', 'Unit2', 'HospAdmTime']
-            np.save('./data/processed_data/P19/extended_static_params.npy', extended_static_list)
+            np.save(_processed_path('P19', 'extended_static_params.npy'), extended_static_list)
             params_all.remove("Gender")
             params_all.remove("Age")
             params_all.remove("Unit1")
@@ -206,7 +214,7 @@ def process_p19data(path):
             params_all.remove('ICULOS')
             print("Parameters: ", params_all)
             print("Number of total parameters:", len(params_all))
-            np.save('./data/processed_data/P19/ts_params.npy', params_all)
+            np.save(_processed_path('P19', 'ts_params.npy'), params_all)
         data = pd.read_csv(file, sep='|')
         sepsis_label = int(data['SepsisLabel'].max())  # 1 if sepsis occurs in any row, otherwise 0
         time = data['ICULOS']
@@ -256,8 +264,8 @@ def process_p19data(path):
             ts_dict = {'id': patient_id, 'static': static, 'extended_static': extended_static, 'arr': ts_array, 'time': t_array, 'length': len(t_array_original)+1, 'mask': mask_array, 'label': sepsis_label}
             tsdict_list.append(ts_dict)
     arr_outcomes = np.array(arr_outcomes)
-    np.save('./data/processed_data/P19/outcomes.npy', arr_outcomes)
-    np.save('./data/processed_data/P19/tsdict_list.npy', tsdict_list)
+    np.save(_processed_path('P19', 'outcomes.npy'), arr_outcomes)
+    np.save(_processed_path('P19', 'tsdict_list.npy'), tsdict_list)
     return tsdict_list
 
 
@@ -320,9 +328,9 @@ def process_mimiciii(path):
     extended_static_list = ['GENDER', 'AGE']
     params_all = feature_map.keys()
     params_all = list(params_all)
-    np.save('./data/processed_data/MIMICIII/static_params.npy', static_param_list)
-    np.save('./data/processed_data/MIMICIII/extended_static_params.npy', extended_static_list)
-    np.save('./data/processed_data/MIMICIII/ts_params.npy', params_all)
+    np.save(_processed_path('MIMICIII', 'static_params.npy'), static_param_list)
+    np.save(_processed_path('MIMICIII', 'extended_static_params.npy'), extended_static_list)
+    np.save(_processed_path('MIMICIII', 'ts_params.npy'), params_all)
     labels = []
     samples = []
     for i in range(len(icu_id)):
@@ -354,8 +362,8 @@ def process_mimiciii(path):
         labels.append(label)
         samples.append(ts_dict)
     labels = np.array(labels)
-    np.save('./data/processed_data/MIMICIII/outcomes.npy', labels)
-    np.save('./data/processed_data/MIMICIII/tsdict_list.npy', samples)
+    np.save(_processed_path('MIMICIII', 'outcomes.npy'), labels)
+    np.save(_processed_path('MIMICIII', 'tsdict_list.npy'), samples)
     return samples
 
 
