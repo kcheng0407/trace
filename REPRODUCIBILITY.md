@@ -112,9 +112,6 @@ the preset of the launcher.
   computes them on the training split only and applies them to every patient.
 - **P19 label.** The target is the maximum `SepsisLabel` over a patient's rows,
   and the input is restricted to the first 48 hours.
-- **MIMIC-III records.** One record per hospital admission of an adult ICU
-  patient, built from its first 48 hours, following the Warpformer
-  preprocessing used by GARLIC.
 - **Time units.** P12 timestamps are stored in minutes, P19 and MIMIC-III
   timestamps in hours, and `prepare_batch` divides all of them by 60. The
   scaling cancels in the max-normalized gaps of the decay imputation.
