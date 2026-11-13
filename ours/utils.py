@@ -36,8 +36,14 @@ def load_data(data):
     else:
         processed_data = np.load(cached, allow_pickle=True)
 
-    processed_data = z_score_normalize(processed_data)
-    return processed_data
+    if os.environ.get('TRACE_ZSCORE', 'all').lower() == 'train':
+        # Statistics from the training split only. The split is deterministic and
+        # does not depend on the values, so it is the same split as in training.
+        train, _, _ = get_data_split(processed_data)
+        train_ids = {id(b) for b in train}
+        stat_mask = [id(b) in train_ids for b in processed_data]
+        return z_score_normalize(processed_data, stat_mask=stat_mask)
+    return z_score_normalize(processed_data)
 
 
 def load_data_params(data):
@@ -96,13 +102,20 @@ def get_logger(logpath, displaying=True, saving=True):
     return logger
 
 
-def z_score_normalize(orig_data):
+def z_score_normalize(orig_data, stat_mask=None):
+    """Per-variable z-score of the observed entries.
+
+    The statistics are computed over every patient (default, the convention of
+    the released GARLIC loader) or, with stat_mask, over the selected patients
+    only (TRACE_ZSCORE=train), and are then applied to every patient.
+    """
     batch = copy.deepcopy(orig_data)
     D = batch[0]['arr'].shape[1]
     D_1 = len(batch[0]['extended_static'])
+    stat_batch = batch if stat_mask is None else [b for b, keep in zip(batch, stat_mask) if keep]
 
     for i in range(D):
-        data = np.concatenate([b['arr'][b['mask'][:, i] == 1, i] for b in batch])
+        data = np.concatenate([b['arr'][b['mask'][:, i] == 1, i] for b in stat_batch])
         if len(data) > 0:
             mean_value = np.mean(data)
             std_value = np.std(data)

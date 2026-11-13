@@ -1,54 +1,164 @@
 {
-  "date": "2026-09-24",
-  "checks": "Small numerical and checkpoint-compatibility diagnostics; no training or benchmark rerun.",
-  "paper_reference_sha256": {
-    "ours/model.py": "e52a91d48ae0793641c89ae90dba258ad4e6fa669aed94cdb2084961406d3e31",
-    "ours/attribution.py": "d39635f9a3b16c4e35d5f764cb8fec01b2e8664d2af51a01f5ae55b86554d517",
-    "ours/verify_completeness.py": "6a6a9df6dc57e22fd7a2bb8624db2c81f71ce6eaa34c520d045561946c27bfde"
-  },
-  "checkpoint_comparison": {
-    "P12": {
-      "dtype": "torch.float32",
-      "max_absolute_gap": 2.0742416381835938e-05,
-      "mean_absolute_gap": 1.609325408935547e-05,
-      "max_cached_forward_error": 0.0,
-      "passed": true,
-      "forward_difference_from_paper": 0.0,
-      "contribution_difference_from_paper": 0.0
-    },
-    "P19": {
-      "dtype": "torch.float32",
-      "max_absolute_gap": 5.245208740234375e-06,
-      "mean_absolute_gap": 2.6226043701171875e-06,
-      "max_cached_forward_error": 0.0,
-      "passed": true,
-      "forward_difference_from_paper": 0.0,
-      "contribution_difference_from_paper": 0.0
-    }
-  },
-  "known_decay_diagnostic": {
-    "gamma_logit_gradient_max_abs": 0.0,
-    "output_change_after_gamma_logit_plus_5": 0.0
-  },
-  "figure_sha256": {
-    "P12_correlation.pdf": "f9e5c063bc37821761f0e2bb1e9cb8b88eeac2e1a93b3b4e2ed4460b3a6ab478",
-    "P12_starvation.pdf": "cafc000209dd878ee5bf654902086db88e6e025dad493808d4718a512a91cfbc",
-    "P19_correlation.pdf": "04c50b1262637937482c5509e2951bd926063d88365d0078f54e8b3e1252319f",
-    "P19_starvation.pdf": "33d986e32d5981ff154cf8481dd59ef5864622680ed31d51bbc3f1231748b26e",
-    "case_studies.pdf": "25b2f3296e3ccd14599e360259a24a2427aa6898d3d80baaf9b3e70a8221f48a",
-    "trace_architecture.pdf": "4fa1361bc3b3c57c92c6e68f62fd87cdd6026fc5f1254409e2c803ad0f44e4ed"
-  },
+  "date": "2026-11-13",
+  "scope": "Checks run on this release. Inference and unit tests only, plus a two-epoch training run; the paper models were trained with the same model, loader and training loop.",
   "unit_tests": {
     "command": "python3 -m unittest discover -s tests -v",
-    "passed": 9,
+    "passed": 13,
     "failed": 0
   },
-  "checkpoint_check_scope": {
-    "seed": 100,
-    "cached_inputs_per_dataset": 2,
-    "state_dict_loading": "strict",
-    "completeness_float32_rtol": 1e-05,
-    "completeness_float32_atol": 1e-05,
-    "criterion": "abs(reconstructed - forward) <= atol + rtol * abs(forward)"
+  "synthetic_completeness": {
+    "command": "python3 -m ours.verify_completeness [--dtype float32]",
+    "float64_max_absolute_gap": 1.9e-16,
+    "float32_max_absolute_gap": 3.3e-07
+  },
+  "checkpoint_reproduction": {
+    "description": "The trained checkpoints of Table 1 are loaded into this release. The whole test split is scored, and on the first batches the decomposition (independent bias, measurement-level credit) is compared with the experiment code that produced the paper.",
+    "P12": {
+      "seeds": [
+        100,
+        101,
+        102,
+        103,
+        104
+      ],
+      "state_dict_loading": "strict",
+      "test_auroc_per_seed": [
+        85.58,
+        86.46,
+        87.73,
+        86.69,
+        87.67
+      ],
+      "test_auprc_per_seed": [
+        56.46,
+        58.05,
+        60.67,
+        58.06,
+        61.13
+      ],
+      "test_auroc_mean_std": [
+        86.83,
+        0.9
+      ],
+      "test_auprc_mean_std": [
+        58.87,
+        1.97
+      ],
+      "max_logit_difference_from_experiment_code": 0.0,
+      "max_contribution_difference_from_experiment_code": 4.76837158203125e-07,
+      "max_bias_difference_from_experiment_code": 0.0,
+      "max_absolute_completeness_gap_float32": 1.8596649169921875e-05
+    },
+    "P19": {
+      "seeds": [
+        100,
+        101,
+        102,
+        103,
+        104
+      ],
+      "state_dict_loading": "strict",
+      "test_auroc_per_seed": [
+        91.46,
+        92.06,
+        90.89,
+        91.92,
+        91.39
+      ],
+      "test_auprc_per_seed": [
+        59.14,
+        61.32,
+        54.62,
+        58.75,
+        60.83
+      ],
+      "test_auroc_mean_std": [
+        91.54,
+        0.47
+      ],
+      "test_auprc_mean_std": [
+        58.93,
+        2.64
+      ],
+      "max_logit_difference_from_experiment_code": 0.0,
+      "max_contribution_difference_from_experiment_code": 4.76837158203125e-07,
+      "max_bias_difference_from_experiment_code": 0.0,
+      "max_absolute_completeness_gap_float32": 5.7220458984375e-06
+    },
+    "MIMICIII": {
+      "seeds": [
+        100,
+        101,
+        102,
+        103,
+        104
+      ],
+      "state_dict_loading": "strict",
+      "test_auroc_per_seed": [
+        90.82,
+        91.25,
+        91.13,
+        90.74,
+        91.15
+      ],
+      "test_auprc_per_seed": [
+        67.76,
+        68.77,
+        68.48,
+        67.41,
+        67.96
+      ],
+      "test_auroc_mean_std": [
+        91.02,
+        0.22
+      ],
+      "test_auprc_mean_std": [
+        68.08,
+        0.55
+      ],
+      "max_logit_difference_from_experiment_code": 0.0,
+      "max_contribution_difference_from_experiment_code": 9.5367431640625e-07,
+      "max_bias_difference_from_experiment_code": 0.0,
+      "max_absolute_completeness_gap_float32": 1.1444091796875e-05
+    }
+  },
+  "training_trajectory": {
+    "description": "P12, seed 100, launcher preset, first two epochs on a different GPU than the paper run.",
+    "this_release": {
+      "epoch0_train_loss": 0.2627,
+      "epoch0_valid_auroc": 0.8121,
+      "epoch0_valid_auprc": 0.4691,
+      "epoch1_train_loss": 0.1124,
+      "epoch1_valid_auroc": 0.8223,
+      "epoch1_valid_auprc": 0.4789
+    },
+    "paper_run_log": {
+      "epoch0_train_loss": 0.2627,
+      "epoch0_valid_auroc": 0.8121,
+      "epoch0_valid_auprc": 0.4691,
+      "epoch1_train_loss": 0.1124,
+      "epoch1_valid_auroc": 0.8223,
+      "epoch1_valid_auprc": 0.4788
+    }
+  },
+  "source_sha256": {
+    "ours/model.py": "0eb443b12083f4431433fcb05da346aa5b18626542438252b1540be86b97788a",
+    "ours/attribution.py": "72b4f3da7ce33059282accc7ffb07358afbc90c1aaa08415e82b7ae52c4b2810",
+    "ours/train.py": "439914ac5b7d41aaafd6697c5ff7b4ffa929e1be9b802afa5d8032196c783add",
+    "ours/utils.py": "5b1d23d0ecad42436f85d85265b75e02a76c372e84ffbda1fcefc12338a3f017",
+    "ours/verify_completeness.py": "e23389c62a631190b52fdd53c74bc11db73d029d472ae03d8ccb6301ca6a3e33",
+    "ours/scripts/train.sh": "29799c910613df64e6c33795e921f3bfccf089e0c372a2a48863fb48d4c4e04d"
+  },
+  "figure_sha256": {
+    "P12_correlation.pdf": "7c2ec14150aec9b9e7a284dac56c0e93bd25938d4d4a1f647d874cf1bc71354e",
+    "P12_starvation.pdf": "c65451a604db29c676c175bace7bb578c35de92b555a72f362327bdf6a070830",
+    "P19_correlation.pdf": "3de54bda0bbf1bef8e5f5a0003d5789a3ee258053ec3d7d1df92b6869a5c9e05",
+    "P19_starvation.pdf": "a2fd7bae55ed501829767d28629e5360c51911c66c07b0e31294aefba908da6b",
+    "case_studies.pdf": "f41596c1b6ba9c0426e720bcc739672a60c2d4ffb848c031419b9dc340ba3f72",
+    "groar_auprc.pdf": "ef5ef8433fd5703d7b37f6c51b8cd6a05a12a50d094911d8cce3dd54bc85164f",
+    "perturbation_curves.pdf": "ce9da93509d95d2d181775edee4913ecb20818b5f322f76d9b32c566c040db58",
+    "sensitivity.pdf": "58850ce0df68d3396141265f9be1fa1858871e186cbcd1d909d805a092b2f9eb",
+    "trace_architecture.pdf": "4fa1361bc3b3c57c92c6e68f62fd87cdd6026fc5f1254409e2c803ad0f44e4ed",
+    "valueonly_control.pdf": "b56040f628e82b99f2d5898178a28103fdb8b6ac7802ff254e927a70ede6f398"
   }
 }

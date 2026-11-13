@@ -51,6 +51,20 @@ class RetentionLayer(nn.Module):
             else:
                 self.retention_norm = nn.GroupNorm(num_heads, hidden_dim)
 
+    def decay_matrix(self, T, device, dtype):
+        """D[h, t, j] = gamma_h ** (t - j) for j <= t, with gamma_h = sigmoid(gamma_logit[h]).
+
+        The decay is a learned parameter per head and does not depend on the
+        input. Entries with j > t are removed by the causal mask in forward.
+        """
+        positions = torch.arange(T, device=device, dtype=dtype)
+        if self.causal:
+            exponent = (positions.unsqueeze(1) - positions.unsqueeze(0)).clamp(min=0)
+        else:
+            exponent = (positions.unsqueeze(1) - positions.unsqueeze(0)).abs()
+        gamma = torch.sigmoid(self.gamma_logit).to(dtype)
+        return gamma.view(-1, 1, 1) ** exponent.unsqueeze(0)
+
     def forward(self, x):
         B, T, _ = x.size()
         residual = x
@@ -60,17 +74,7 @@ class RetentionLayer(nn.Module):
         K = self.key(x).view(B, T, self.num_heads, self.head_dim).permute(0, 2, 1, 3)
         V = self.value(x).view(B, T, self.num_heads, self.head_dim).permute(0, 2, 1, 3)
 
-        gamma = torch.sigmoid(self.gamma_logit)
-        positions = torch.arange(T, device=x.device).float()
-        if self.causal:
-            # Historical experiment behavior: this is j - t, so every
-            # retained (j <= t) decay factor is one. Kept for checkpoint
-            # compatibility; see REPRODUCIBILITY.md before changing it.
-            diff = (positions.unsqueeze(0) - positions.unsqueeze(1)).clamp(min=0)
-        else:
-            diff = (positions.unsqueeze(0) - positions.unsqueeze(1)).abs()
-        D = gamma.view(-1, 1, 1) ** diff.unsqueeze(0)
-        D = D.unsqueeze(0)
+        D = self.decay_matrix(T, x.device, x.dtype).unsqueeze(0)
 
         scores = torch.matmul(Q, K.transpose(-1, -2)) / (self.head_dim ** 0.5)
         scores = scores * D
@@ -274,6 +278,13 @@ class PositionalEncoding(nn.Module):
 
 
 class SignalAttentionLayer(nn.Module):
+    """Attention across the N variables of one time step.
+
+    Input x: [B, N, D, L]. Every attention group holds the N variable tokens of
+    a single time step, and the layer returns one token per time step, [B, L, D],
+    in time order.
+    """
+
     def __init__(self, input_dim, max_len=10):
         super().__init__()
         self.query = nn.Linear(input_dim, input_dim)
@@ -285,9 +296,9 @@ class SignalAttentionLayer(nn.Module):
     def forward(self, x):
         pe = self.position_encoding()
         x = x + pe.unsqueeze(-1).expand(x.size(0), x.size(1), x.size(2), x.size(3))
-        x = x.permute(0, 1, 3, 2)
-        B, N, L, D = x.size()
-        x = x.reshape(B * L, N, D)
+        x = x.permute(0, 3, 1, 2)                 # [B, L, N, D]
+        B, L, N, D = x.size()
+        x = x.reshape(B * L, N, D)                # one group per (patient, time step)
         Q = self.query(x)
         K = self.key(x)
         V = self.value(x)

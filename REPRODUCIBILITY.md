@@ -1,105 +1,143 @@
 # Implementation and reproduction notes
 
-Release synchronization: 2026-09-24.
+Release of the revised manuscript (2026-11-13). Every model in the paper was
+trained with the model, data loader and training loop of this repository.
 
-## Source of the manuscript results
+## Changes since the first release
 
-The experiment drivers for attribution caches, reconstruction error, and speed
-import `trace_experiments/ours` and load its trained checkpoints. The local `trace/ours/model.py`
-and `trace/ours/attribution.py` are byte-identical to those two files in
-`trace_experiments/ours`, and this release carries the same normalization
-operators and the same independent bias sweep. It keeps the prediction path and
-checkpoint parameter names. Experimental auxiliary heads and unfinished ablation
-machinery are not part of the release.
+### 1. Signal-attention grouping
 
-The paper title is **TRACE: Temporal Relevance Attribution for Clinical
-Explanations**. ICLR 2027 identifies the current manuscript format/review
-context, not an acceptance or publication claim.
+Signal attention aggregates the `K` variables of one time step into a single
+token. The first release flattened the latent states in variable-major order,
+so a group of `K` tokens could mix time steps of one variable and cross
+variable boundaries. The layer now exchanges the variable and time axes before
+grouping:
+
+```python
+# first release
+x = x.permute(0, 1, 3, 2)      # [B, K, T', D]
+B, N, L, D = x.size()
+x = x.reshape(B * L, N, D)     # groups do not correspond to time steps
+
+# this release
+x = x.permute(0, 3, 1, 2)      # [B, T', K, D]
+B, L, N, D = x.size()
+x = x.reshape(B * L, N, D)     # one group per (patient, time step)
+```
+
+The output is `[B, T', D]` with one token per time step, in time order, and
+this is the sequence that enters the retention stack. In `ours/attribution.py`
+the cached forward, the backward step `_backprop_signal_attn` and the
+positional term of the bias use the same layout, so no permutation has to be
+inverted any more.
+
+The first release inherited these lines from the released GARLIC
+implementation (`SignalAttentionLayer.forward`), whose paper defines the
+attention over the signals of one time step. The GARLIC rows of the revised
+paper are trained with the same two-line change.
+
+`tests/test_attribution.py::test_signal_attention_groups_the_variables_of_one_time_step`
+checks the property directly: changing all variables at one time step changes
+the output token of that time step and no other.
+
+### 2. Retention decay
+
+```text
+R[t, j] = (Q[t] @ K[j]) / sqrt(head_dim) * D[t, j]
+D[t, j] = gamma_h ** (t - j)  for j <= t,   0 otherwise
+gamma_h = sigmoid(gamma_logit[h])            one learned parameter per head
+```
+
+`D` does not depend on the input. The first release used a uniform causal
+weighting (`gamma = 1`); the decay is now learned. Fixing `gamma = 1` is the
+"no decay" arm of the ablation table in the paper.
+
+### 3. Measurement-level credit
+
+The decay imputation is linear in the measurements for a fixed observation
+pattern:
+
+```text
+x_tilde[t] = x[t]                                          if observed
+x_tilde[t] = d[t] * x[last(t)] + (1 - d[t]) * mean_s x[s]  if missing
+```
+
+`exact_decomposition(..., target='observed')`, the default, passes the backward
+sweep through this map, so the credit of an imputed entry goes to the
+measurements it was computed from and `C` is zero where nothing was measured.
+`target='imputed'` stops at the imputed input. Both variants have the same
+total and the same bias.
+
+### 4. Configurations and tuning
+
+`ours/scripts/train.sh` holds the configurations of Table 5. On P12 and P19 the
+window, feature and hidden sizes, the batch size, the reconstruction optimiser
+settings, the graph weight and the training schedule are GARLIC's published
+values and are not tuned. Three settings are tuned on an 18-point grid:
+
+```text
+P12   lr_cls {1e-5, 3e-5, 1e-4}  x  wd_cls {1e-5, 1e-4, 1e-3}  x  layers {1, 2}
+P19   lr_cls {1e-4, 3e-4, 1e-3}  x  wd_cls {1e-5, 1e-4, 1e-3}  x  layers {1, 3}
+```
+
+The grid point with the highest validation AUPRC on seed 100 is trained with
+seeds 100 to 104. Within a run the retained checkpoint is the one with the
+lowest validation classification loss. `LR_CLS`, `WD_CLS` and `LAYERS` override
+the preset of the launcher.
 
 ## Attribution operators
 
-- **LayerNorm:** `J[output, input]` scales by the output coordinate's learned
-  gamma. A unit test compares the complete Jacobian with PyTorch autograd.
-- **GroupNorm:** the model applies GN to `[batch, hidden, time]`; each head's
-  statistics pool over both time and its channels. The release uses the
-  matching cross-time VJP and JVP and checks both against autograd, including
-  influence on other time positions.
-- **Bias:** the default API accumulates affine constants independently, using
-  the paper verification sweep. Residual bias is available explicitly for
-  compatibility. Both modes produce the same contributions.
-- **Imports and precision:** package-style imports work; temporary tensors
-  follow the actual input dtype, including `model.double()` without changing
-  PyTorch's global default dtype.
-- **Defaults and launchers:** softmax-free retention and GELU FFNs default to
-  enabled, and each dataset has its full recorded training preset. The shell
-  wrapper supports `DRY_RUN=1` for review without training.
-- **Preprocessing paths:** generated files are rooted in `data/processed_data`,
-  can be loaded there without manual copying, and preprocessing accepts a
-  selected dataset list.
+- **Activations.** ReLU and GELU use the rescale multiplier `f(z) / z`, which
+  reproduces the activation exactly at the evaluated point.
+- **LayerNorm.** Exact Jacobian `J[output, input]`, scaled by the learned gain
+  of the output coordinate. A unit test compares it with autograd.
+- **GroupNorm.** The model applies GroupNorm to `[batch, hidden, time]`, so the
+  statistics of a head pool over its channels and over time. The release uses
+  the matching cross-time vector-Jacobian and Jacobian-vector products, both
+  checked against autograd.
+- **Attention and retention.** Weights are held at their evaluated values and
+  the credit follows the value path.
+- **Bias.** The default API accumulates every additive constant on its own
+  (layer biases, positional encodings, mask terms, normalization intercepts).
+  A wrong backward operator therefore shows up as a completeness gap; the test
+  suite corrupts the graph backward on purpose and checks that the gap appears.
 
-## Implementation notes
+## Data and preprocessing
 
-### 1. Retention weighting
-
-The retention coefficient is
-
-```text
-R[t,j] = (Q[t] @ K[j]) / sqrt(head_dim) * D[t,j],  D[t,j] = 0 for j > t.
-```
-
-`D` is input-independent. The released configuration uses the uniform causal
-weighting `D[t,j] = 1` for `j <= t` (`gamma = 1`); the `gamma_logit` parameter
-is kept for checkpoint compatibility and does not affect outputs in this
-configuration. RetNet's exponential form `gamma**(t-j)` is a supported
-generalization of the same derivation; using it requires retraining and
-regenerating caches. The input-decay imputation front end is a separate module.
-
-### 2. Signal-attention grouping
-
-`SignalAttentionLayer.forward` flattens the `[K, T']` latent states in
-variable-major order and applies attention to consecutive groups of `K` tokens;
-the group index is the position index of the temporal core. This follows the
-GARLIC front end. The reshape is a fixed permutation of the same tokens, and the
-attribution inverts exactly that permutation, so the decomposition is exact.
-
-### 3. Normalization
-
-The loader z-scores each variable with per-variable statistics of its observed
-entries computed over the cohort, following the released GARLIC preprocessing.
-The statistics are label-free, and every compared method consumes the same
-preprocessed tensors.
-
-### 4. Reproduction details
-
-- The P19 target is the maximum `SepsisLabel` over each source patient's rows;
-  the input is restricted to the first 48 hours (patient-level label).
-- P12 timestamps are stored in minutes; P19 and MIMIC-III timestamps are stored
-  in hours. The shared `prepare_batch` divides all datasets by 60. Uniform
-  scaling cancels in the max-normalized input-decay gaps; check the conversion
-  before labeling exported time axes.
-- Input-decay gaps are divided by a batch-wide maximum, so reproducing cached
-  outputs requires the same batch composition.
-- The reconstruction loss is the observed-entry MSE divided by the mask mean.
-- GroupNorm pools over the complete sequence and the temporal attention reads
-  the whole record: the released model is a whole-record predictor.
+- **Split.** One stratified 80/10/10 split with a fixed random state, shared by
+  all seeds.
+- **Normalisation.** Each variable is z-scored with the statistics of its
+  observed entries. By default the statistics are computed over the whole
+  cohort, the convention of the released GARLIC loader. `TRACE_ZSCORE=train`
+  computes them on the training split only and applies them to every patient.
+- **P19 label.** The target is the maximum `SepsisLabel` over a patient's rows,
+  and the input is restricted to the first 48 hours.
+- **Time units.** P12 timestamps are stored in minutes, P19 and MIMIC-III
+  timestamps in hours, and `prepare_batch` divides all of them by 60. The
+  scaling cancels in the max-normalized gaps of the decay imputation.
+- **Imputation gaps** are divided by their maximum over the batch.
+- **Reconstruction loss** is the mean squared error on the observed entries
+  divided by the mask mean.
+- **Whole-record model.** GroupNorm pools over the complete sequence and the
+  temporal attention reads the whole record.
 
 ## Validation
 
-The test suite checks normalization against autograd, float32/float64
-independent completeness against an ordinary forward, residual-mode agreement,
-and deliberate corruption of the graph backward. It also checks the supported
-softmax/no-FFN ablation, rejects unsupported variants, and verifies dataset
-launch and cache paths using synthetic fixtures.
+`RELEASE_VALIDATION.json` records the checks run on this release.
 
-The release additionally compares existing P12 and P19 seed-100 checkpoints on
-two cached inputs each with the paper implementation; forward outputs and
-contributions agree exactly. Numerical results are recorded in
-`RELEASE_VALIDATION.json`.
+- 13 unit tests pass.
+- The synthetic completeness check passes in single and double precision.
+- The trained checkpoints of Table 1 load with `strict=True`. Scoring the whole
+  test split with this release reproduces the reported metrics on P12, P19 and
+  MIMIC-III for all five seeds, and the logits are identical to those of the
+  experiment code.
+- A two-epoch run of the P12 preset reproduces the first two epochs of the
+  paper's training log.
 
-## Assets not included
+## Not included
 
-This repository contains training and attribution code plus the six manuscript
-figure PDFs. It does not package the experiment workspace's gROAR
-ranking/retraining runner, full benchmark launchers, trained checkpoints,
-exact dataset/split manifests, hyperparameter-search logs, or figure-generation
-sources. The runtime dependencies are lower bounds, not a locked environment.
+This repository contains the model, the exact attribution, the training loop,
+the preprocessing and the manuscript figures. It does not contain trained
+checkpoints, patient data, the baseline implementations, or the drivers of the
+gROAR and perturbation experiments. The dependencies in `requirements.txt` are
+lower bounds, not a locked environment.

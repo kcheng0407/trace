@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 import torch
 from ours.model import Model
+from ours import model as attr_model
 from ours import attribution as attr
 from ours.verify_completeness import check_completeness
 
@@ -83,6 +84,52 @@ class AttributionTests(unittest.TestCase):
             C, bias, z = attr.exact_decomposition(*args, bias_mode='residual')
             torch.testing.assert_close(C.sum((1, 2)) + bias, z)
 
+    def test_signal_attention_groups_the_variables_of_one_time_step(self):
+        # Changing every variable at one time step must change the output token
+        # of that time step only, and the tokens must stay in time order.
+        torch.manual_seed(3)
+        layer = attr_model.SignalAttentionLayer(8, max_len=4).double().eval()
+        x = torch.randn(2, 4, 8, 6, dtype=torch.float64)            # [B, N, D, L]
+        base, weights = layer(x)
+        self.assertEqual(base.shape, (2, 6, 8))
+        self.assertEqual(weights.shape, (2, 6, 4, 4))
+        for t in range(6):
+            moved = x.clone()
+            moved[:, :, :, t] += torch.randn(2, 4, 8, dtype=torch.float64)
+            changed = (layer(moved)[0] - base).abs().amax(dim=(0, 2)) > 1e-9
+            self.assertEqual(changed.nonzero().flatten().tolist(), [t])
+        # Reference: attention over the N tokens of each time step, written out.
+        tokens = (x + layer.position_encoding().unsqueeze(-1)).permute(0, 3, 1, 2)
+        q, k, v = layer.query(tokens), layer.key(tokens), layer.value(tokens)
+        ref_w = torch.softmax(q @ k.transpose(-1, -2) / 8 ** 0.5, dim=-1)
+        torch.testing.assert_close(base, (ref_w @ v).sum(dim=2))
+
+    def test_retention_decay_is_gamma_to_the_elapsed_steps(self):
+        layer = attr_model.RetentionLayer(8, num_heads=2, no_softmax=True).double()
+        with torch.no_grad():
+            layer.gamma_logit.copy_(torch.tensor([0.0, 2.0], dtype=torch.float64))
+        D = layer.decay_matrix(5, 'cpu', torch.float64)
+        gamma = torch.sigmoid(layer.gamma_logit)
+        for t in range(5):
+            for j in range(t + 1):
+                torch.testing.assert_close(D[:, t, j], gamma ** (t - j))
+        # The decay is live: the output depends on gamma, and step t never reads j > t.
+        x = torch.randn(1, 5, 8, dtype=torch.float64, requires_grad=True)
+        out, weights = layer(x)
+        grad = torch.autograd.grad(out.sum(), layer.gamma_logit)[0]
+        self.assertGreater(grad.abs().min().item(), 1e-8)
+        self.assertEqual(weights.triu(diagonal=1).abs().max().item(), 0.0)
+
+    def test_measurement_level_credit(self):
+        model, x, mask, time = self.fixture()
+        C, bias, z = attr.exact_decomposition(model, x, mask, time)
+        Ci, bias_i, _ = attr.exact_decomposition(model, x, mask, time, target='imputed')
+        self.assertEqual(C[mask == 0].abs().max().item(), 0.0)     # credit only on measurements
+        self.assertGreater(Ci[mask == 0].abs().max().item(), 1e-6)  # imputed entries carried credit before
+        torch.testing.assert_close(C.sum((1, 2)), Ci.sum((1, 2)))    # the total is unchanged
+        torch.testing.assert_close(bias, bias_i)
+        torch.testing.assert_close(C.sum((1, 2)) + bias, z)
+
     def test_softmax_ablation_and_no_ffn(self):
         with patch.dict(os.environ, TRACE_NO_SOFTMAX='false', TRACE_FFN='false'):
             self.assertTrue(check_completeness(*self.fixture())['passed'])
@@ -91,6 +138,8 @@ class AttributionTests(unittest.TestCase):
         args = self.fixture()
         with self.assertRaises(ValueError):
             attr.exact_decomposition(*args, bias_mode='typo')
+        with self.assertRaises(ValueError):
+            attr.exact_decomposition(*args, target='typo')
         args[0].predictor.layers[0].use_rmsnorm = True
         with self.assertRaises(NotImplementedError):
             attr.exact_decomposition(*args)

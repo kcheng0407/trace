@@ -1,18 +1,40 @@
-"""TRACE contributions on the imputed-input value path.
+"""Exact decomposition of the TRACE logit into per-measurement contributions.
 
 C already includes the input product: logit = C.sum((1, 2)) + bias.
-Attention/retention maps are frozen; normalization affine intercepts and
-mask-path terms are accumulated independently by the default public API.
+Attention and retention maps are held at their evaluated values. Layer biases,
+positional terms, mask-path terms and normalization intercepts are accumulated
+independently by the default public API, so the identity can be checked against
+an ordinary forward pass. By default the credit of every imputed entry is passed
+on to the measurements it was computed from (target='observed').
 """
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-if __package__:
-    from .model import impute_using_input_decay
-else:
-    from model import impute_using_input_decay
+
+
+def _impute_with_cache(data, delta_ts, mask, w_input_decay, b_input_decay):
+    """Same arithmetic as model.impute_using_input_decay. Also returns the decay
+    factor and the time index of the carried-forward observation, which the
+    backward sweep needs to pass credit through the imputation."""
+    n_traj, n_tp, n_dims = data.size()
+    missing_mask = (mask == 0)
+    cum_delta_ts = delta_ts.expand(-1, -1, n_dims).clone()
+    data_last_obsv = data.clone()
+    last_idx = torch.zeros(n_traj, n_tp, n_dims, dtype=torch.long, device=data.device)
+    for t in range(1, n_tp):
+        cum_delta_ts[:, t, :] += cum_delta_ts[:, t - 1, :] * missing_mask[:, t, :]
+        data_last_obsv[:, t, :] = torch.where(
+            missing_mask[:, t, :], data_last_obsv[:, t - 1, :], data_last_obsv[:, t, :])
+        last_idx[:, t, :] = torch.where(
+            missing_mask[:, t, :], last_idx[:, t - 1, :], torch.full_like(last_idx[:, t, :], t))
+    cum_delta_ts = cum_delta_ts / cum_delta_ts.max()
+    decay = torch.exp(
+        -torch.clamp(w_input_decay * cum_delta_ts + b_input_decay, min=0, max=1000))
+    data_means = torch.mean(data, dim=1, keepdim=True)
+    x_tilde = data * mask + (1 - mask) * (decay * data_last_obsv + (1 - decay) * data_means)
+    return x_tilde, decay, last_idx
 
 
 def _relu_effective_slope(z):
@@ -127,10 +149,13 @@ def _forward_with_cache(model, arr, mask, time, static=None):
     delta_ts = (temp_time[:, 1:] - temp_time[:, :-1]).to(device)
     delta_ts = torch.cat([zero_delta_time, delta_ts], dim=1)
 
-    x_tilde = impute_using_input_decay(
+    x_tilde, decay, last_idx = _impute_with_cache(
         arr, delta_ts.unsqueeze(2), mask,
-        model.w_input_decay, model.b_input_decay, device)
+        model.w_input_decay, model.b_input_decay)
     cache['x_tilde'] = x_tilde
+    cache['decay'] = decay
+    cache['last_idx'] = last_idx
+    cache['arr'] = arr
     cache['mask'] = mask
     cache['delta_ts'] = delta_ts
 
@@ -211,10 +236,10 @@ def _forward_with_cache(model, arr, mask, time, static=None):
     sa = model.aggregator
     pe_sig = sa.position_encoding()
     l_out_pe = l_out + pe_sig.unsqueeze(-1).expand(B, N, d_feat, T_prime)
-    l_out_pe = l_out_pe.permute(0, 1, 3, 2)
 
+    # One attention group per (patient, time step), holding its N variable tokens.
     BL = B * T_prime
-    x_sa = l_out_pe.reshape(BL, N, d_feat)
+    x_sa = l_out_pe.permute(0, 3, 1, 2).reshape(BL, N, d_feat)
 
     Q_sa = sa.query(x_sa)
     K_sa = sa.key(x_sa)
@@ -246,11 +271,7 @@ def _forward_with_cache(model, arr, mask, time, static=None):
         K = layer.key(x_normed).view(Bret, Tret, n_heads, d_head).permute(0, 2, 1, 3)
         V = layer.value(x_normed).view(Bret, Tret, n_heads, d_head).permute(0, 2, 1, 3)
 
-        gamma = torch.sigmoid(layer.gamma_logit)
-        positions = torch.arange(Tret, device=device).float()
-        # Mirror the model forward exactly (uniform causal weighting); see REPRODUCIBILITY.md.
-        diff = (positions.unsqueeze(0) - positions.unsqueeze(1)).clamp(min=0)
-        D_matrix = gamma.view(-1, 1, 1) ** diff.unsqueeze(0)
+        D_matrix = layer.decay_matrix(Tret, device, x_normed.dtype)
 
         scores = torch.matmul(Q, K.transpose(-1, -2)) / (d_head ** 0.5)
         scores = scores * D_matrix.unsqueeze(0)
@@ -415,7 +436,7 @@ def _backprop_retention_layer(layer, layer_cache, g):
     Forward:
         x_normed = LN(x_in)
         Q, K, V = projections(x_normed) → multi-head
-        scores = (QK^T / √d) * D   (no softmax, causal; D is the input-independent causal weighting)
+        scores = (QK^T / √d) * D   (no softmax, causal; D[t, j] = gamma_h^(t-j), a learned parameter)
         output = GroupNorm(scores · V)
         output = output_proj(output)
         x_out = x_in + output   (residual)
@@ -491,14 +512,12 @@ def _backprop_signal_attn(model, cache, g):
     N = sa_weights.shape[2]
     d_feat = Wv.shape[0]
 
-    alpha_sum = sa_weights.sum(dim=2)
+    alpha_sum = sa_weights.sum(dim=2)                              # [B, T', N]
 
-    g_through_Wv = g @ Wv
-    g_bl = g_through_Wv.unsqueeze(2) * alpha_sum.unsqueeze(-1)
-
-    g_var = g_bl.reshape(B, N, T_prime, d_feat).permute(0, 2, 1, 3).contiguous()
-
-    return g_var
+    g_through_Wv = g @ Wv                                          # [B, T', D]
+    # Each group is one time step and each token one variable, so the result is
+    # already indexed [B, T', N, D].
+    return (g_through_Wv.unsqueeze(2) * alpha_sum.unsqueeze(-1)).contiguous()
 
 
 def _backprop_message_passing(model, cache, g):
@@ -553,12 +572,30 @@ def _backprop_encoder(model, cache, g):
     return g_input
 
 
-def _backprop_decay(model, cache, g, arr):
-    x_tilde = cache['x_tilde']
-    return g * x_tilde
+def _backprop_decay(cache, g, target='observed'):
+    """Turn the input covector g [B, T, N] into contributions C [B, T, N].
+
+    target='imputed' : C = g * x_tilde, so imputed entries carry credit.
+    target='observed': pass g through the imputation first. For a fixed mask and
+        time grid the imputation is linear in the measurements x, with no constant,
+            x_tilde[t] = x[t]                                         (observed)
+            x_tilde[t] = d[t] * x[p(t)] + (1 - d[t]) * mean_s x[s]    (missing)
+        where p(t) is the last observed step. C then lands only on real
+        measurements, and its total equals the total of the 'imputed' variant.
+    """
+    if target == 'imputed':
+        return g * cache['x_tilde']
+    if target != 'observed':
+        raise ValueError("target must be 'observed' or 'imputed'")
+    mask, decay, last_idx = cache['mask'], cache['decay'], cache['last_idx']
+    missing = 1 - mask
+    g_x = g * mask
+    g_x = g_x.scatter_add(1, last_idx, g * missing * decay)
+    g_x = g_x + (g * missing * (1 - decay)).sum(dim=1, keepdim=True) / g.shape[1]
+    return g_x * cache['arr']
 
 
-def _independent_bias_decomposition(model, arr, mask, time, static=None):
+def _independent_bias_decomposition(model, arr, mask, time, static=None, target='observed'):
     """One backward sweep with an independently accumulated affine intercept.
 
     Returns C [B,T,N], bias [B], logit [B]. Bias is not logit - sum(C).
@@ -669,7 +706,7 @@ def _independent_bias_decomposition(model, arr, mask, time, static=None):
         alpha_sum_bl = sa_w.reshape(BL, N, N).sum(dim=1)            # [BL,N]
         pe_sig = sa.position_encoding()                             # [N,D]
         pe_expand = pe_sig.unsqueeze(-1).expand(B, N, d_feat, T_prime)
-        pe_bl = pe_expand.permute(0, 1, 3, 2).reshape(BL, N, d_feat)  # same
+        pe_bl = pe_expand.permute(0, 3, 1, 2).reshape(BL, N, d_feat)  # token n of every group carries pe[n]
         const_V_bl = pe_bl @ Wv_sa.T + bv_sa                        # [BL,N,D]
         g_bl = g.reshape(BL, d_feat)
         cov_V_bl = g_bl.unsqueeze(1) * alpha_sum_bl.unsqueeze(-1)   # [BL,N,D]
@@ -707,18 +744,23 @@ def _independent_bias_decomposition(model, arr, mask, time, static=None):
         g_input = _backprop_encoder(model, cache, g)                # [B,T,N]
 
         # ---- final attribution ------------------------------------------
-        C = g_input * cache['x_tilde']
+        C = _backprop_decay(cache, g_input, target)
         return C, bias, y_hat
 
 
 def exact_decomposition(model, arr, mask, time, static=None, verbose=False,
-                        *, bias_mode='independent'):
-    """Compute signed logit contributions on the imputed-input value path.
+                        *, bias_mode='independent', target='observed'):
+    """Decompose the logit exactly into signed per-measurement contributions.
 
     Returns:
-        C: [B, T, N], already multiplied by x_tilde.
+        C: [B, T, N], already multiplied by the input.
         bias: [B], including layer/PE/mask terms and normalization intercepts.
         logit: [B], before sigmoid.
+
+    target='observed' (default) credits only real measurements: the credit of an
+    imputed entry is passed on to the measurements it was computed from.
+    target='imputed' keeps the credit on the imputed input x_tilde. Both have the
+    same total, so the completeness identity is unchanged.
 
     By default bias is accumulated independently, so the completeness check
     is falsifiable. bias_mode='residual' preserves the previous faster API's
@@ -734,10 +776,12 @@ def exact_decomposition(model, arr, mask, time, static=None, verbose=False,
                 "GroupNorm (or the softmax ablation), not RMSNorm.")
     if model.predictor.use_ffn and any(f.use_swiglu for f in model.predictor.ffn_layers):
         raise NotImplementedError("SwiGLU exact decomposition is not implemented")
+    if target not in {'observed', 'imputed'}:
+        raise ValueError("target must be 'observed' or 'imputed'")
     if bias_mode == 'independent':
-        result = _independent_bias_decomposition(model, arr, mask, time, static)
+        result = _independent_bias_decomposition(model, arr, mask, time, static, target)
     else:
-        result = _residual_bias_decomposition(model, arr, mask, time, static)
+        result = _residual_bias_decomposition(model, arr, mask, time, static, target)
     if verbose:
         C, bias, logit = result
         error = (C.sum(dim=(1, 2)) + bias - logit).abs().max()
@@ -745,7 +789,7 @@ def exact_decomposition(model, arr, mask, time, static=None, verbose=False,
     return result
 
 
-def _residual_bias_decomposition(model, arr, mask, time, static=None):
+def _residual_bias_decomposition(model, arr, mask, time, static=None, target='observed'):
     """Compatibility path; residual bias is not a correctness check."""
     model.eval()
     with torch.no_grad():
@@ -760,7 +804,7 @@ def _residual_bias_decomposition(model, arr, mask, time, static=None):
         g = _backprop_message_passing(model, cache, g)
         g = _backprop_timelag_attn(model, cache, g)
         g = _backprop_encoder(model, cache, g)
-        C = _backprop_decay(model, cache, g, arr)
+        C = _backprop_decay(cache, g, target)
 
         C_sum = C.sum(dim=(1, 2))
         bias = y_hat - C_sum

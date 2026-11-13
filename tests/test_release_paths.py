@@ -16,13 +16,14 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class ReleasePathsTests(unittest.TestCase):
     def test_training_dataset_presets_from_arbitrary_cwd(self):
+        # (heads, layers, window, feature, hidden, batch, lr_cls, wd_cls, lambda_cls, patience)
         expected = {
-            'P12': (4, 1, 7, 150, '1.41e-05', '5'),
-            'P19': (8, 3, 9, 150, '3.16e-04', '20'),
-            'MIMICIII': (8, 1, 7, 100, '2.00e-04', '20'),
+            'P12': (8, 2, 3, 16, 128, 64, '1e-4', '1e-4', '5', 3),
+            'P19': (8, 1, 9, 32, 512, 256, '1e-3', '1e-3', '5', 3),
+            'MIMICIII': (8, 1, 7, 32, 128, 64, '2e-4', '1e-4', '20', 5),
         }
         env = {k: v for k, v in os.environ.items() if not k.startswith('TRACE_')}
-        for dataset, (heads, layers, window, epochs, lr, cls) in expected.items():
+        for dataset, (heads, layers, window, feature, hidden, batch, lr, wd, cls, patience) in expected.items():
             with self.subTest(dataset=dataset):
                 output = subprocess.check_output(
                     ['bash', str(ROOT / 'ours/scripts/train.sh'), '103'], cwd='/tmp',
@@ -32,10 +33,26 @@ class ReleasePathsTests(unittest.TestCase):
                 self.assertIn(f'TRACE_LAYERS={layers}', settings)
                 words = shlex.split(command)[2:]
                 args = dict(zip(words[::2], words[1::2]))
-                for key, value in {'--window_size': str(window), '--epochs': str(epochs),
-                                   '--lr_cls': lr, '--lambda_cls': cls,
+                for key, value in {'--window_size': str(window), '--feature_dim': str(feature),
+                                   '--hidden_size': str(hidden), '--batch_size': str(batch),
+                                   '--epochs': '100', '--lr_cls': lr, '--wd_cls': wd,
+                                   '--lambda_cls': cls, '--patience': str(patience),
                                    '--seed': '103', '--data': dataset}.items():
                     self.assertEqual(args[key], value)
+
+    def test_train_only_normalisation_uses_training_statistics(self):
+        rng = np.random.default_rng(0)
+        records = [{'arr': rng.normal(size=(4, 2)), 'mask': np.ones((4, 2)), 'label': i % 2,
+                    'static': [0], 'extended_static': [0.], 'time': np.zeros((4, 1))}
+                   for i in range(40)]
+        train, _, _ = utils.get_data_split(records)
+        keep = [any(r is t for t in train) for r in records]
+        out = utils.z_score_normalize(records, stat_mask=keep)
+        pooled = np.concatenate([o['arr'] for o, k in zip(out, keep) if k])
+        np.testing.assert_allclose(pooled.mean(0), 0, atol=1e-12)
+        np.testing.assert_allclose(pooled.std(0), 1, atol=1e-12)
+        everyone = np.concatenate([o['arr'] for o in out])
+        self.assertGreater(np.abs(everyone.mean(0)).max(), 1e-6)
 
     def test_generated_cache_is_loaded_without_a_manual_symlink(self):
         with tempfile.TemporaryDirectory() as temp:

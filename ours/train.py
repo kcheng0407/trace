@@ -35,6 +35,8 @@ def get_args():
     parser.add_argument('--window_size', type=int, default=9)
     parser.add_argument('--lambda_cls', type=float, default=5)
     parser.add_argument('--lambda_graph', type=float, default=1e-2)
+    parser.add_argument('--lambda_rec', type=float, default=1.0,
+                        help='weight of the reconstruction loss (1 in all reported runs; 0 for the ablation)')
     parser.add_argument('--patience', type=int, default=3)
     parser.add_argument('--warm_up', type=int, default=40)
     parser.add_argument('--model', type=str, default='TRACE')
@@ -72,9 +74,9 @@ def evaluate(model, data, args, criterion=None):
             batch = data[i:i + args.batch_size]
             arr, mask, time_t, label, static = prepare_batch(batch, args.device)
             out, loss_m, _, _ = model(arr, mask, time_t, static=static)
+            if criterion is not None:
+                loss_total += criterion(out, label).item()
             out = torch.sigmoid(out)
-            loss = criterion(out, label)
-            loss_total += loss.item()
             all_labels.append(label)
             all_outputs.append(out)
     labels = torch.cat(all_labels, 0).cpu().detach().numpy()
@@ -156,7 +158,7 @@ if __name__ == '__main__':
                     out, loss_m, _, _ = model(arr, mask, time_t, static=static)
                     cls_loss = nn.BCEWithLogitsLoss()(out, label) * args.lambda_cls
                     lasso_loss = torch.sum(torch.abs(model.message_passing.adj)) * args.lambda_graph
-                    loss = loss_m + cls_loss + lasso_loss
+                    loss = args.lambda_rec * loss_m + cls_loss + lasso_loss
                     out = torch.sigmoid(out)
                     loss.backward()
                     optimizer.step()
