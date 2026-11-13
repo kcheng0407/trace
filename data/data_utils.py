@@ -335,7 +335,6 @@ def process_mimiciii(path):
     samples = []
     for i in range(len(icu_id)):
         ID = icu_id[i][1]
-        import numpy as np
 
         if ID in adm2subj_dict:
             gender_series = pat.loc[pat['SUBJECT_ID'] == adm2subj_dict[ID], 'GENDER'].map({'F': 0, 'M': 1})

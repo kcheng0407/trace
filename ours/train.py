@@ -256,6 +256,8 @@ if __name__ == '__main__':
         auprc_results.append(test_auprc)
 
     logger.info(f'Average AUC: {np.mean(auc_results):.4f}, AUPRC: {np.mean(auprc_results):.4f}')
-    logger.info(f'STD AUC: {np.std(auc_results):.4f}, AUPRC: {np.std(auprc_results):.4f}')
+    if len(auc_results) > 1:   # sample standard deviation over runs, as reported in the paper
+        logger.info(f'STD AUC: {np.std(auc_results, ddof=1):.4f}, '
+                    f'AUPRC: {np.std(auprc_results, ddof=1):.4f}')
     total_time = time.time() - total_train_start
     logger.info(f'Total training time: {total_time/3600:.2f} hours ({total_time/60:.1f} min)')

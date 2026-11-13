@@ -57,7 +57,7 @@ train_command=(python3 ours/train.py \
   --warm_up 40 \
   --early_stopping 10 \
   --device "${DEVICE}" \
-  --model "${DATA}_seed${SEED}")
+  --model "${DATA}_lr${lr_cls}_wd${wd_cls}_L${layers}_seed${SEED}")
 
 # Inspect the exact invocation without loading data or starting training.
 if [[ "${DRY_RUN:-0}" == 1 ]]; then

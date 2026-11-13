@@ -38,7 +38,7 @@ attention and a classifier.
 
 All models in the paper were retrained with this code.
 `RELEASE_VALIDATION.json` records that this release reproduces the test
-metrics of Table 1 on the trained P12 and P19 checkpoints.
+metrics of Table 1 from the trained checkpoints of all three datasets.
 
 ## Setup and numerical checks
 
@@ -108,7 +108,8 @@ done
 
 `DRY_RUN=1` prints the command without training. `DEVICE=cpu` or
 `DEVICE=cuda:0` selects the device. Logs go to `logs/<DATASET>/` and
-checkpoints to `models/<DATASET>/`. The five runs are five training seeds on
+checkpoints to `models/<DATASET>/`, named after the dataset, the three tuned
+settings and the seed. The five runs are five training seeds on
 one split, not five cross-validation folds.
 
 | Setting | P12 | P19 | MIMIC-III |
@@ -142,8 +143,10 @@ Test results of this code with these presets (mean ± std over seeds 100–104):
 from ours.model import Model
 from ours.attribution import exact_decomposition
 
-# model: configured and loaded checkpoint, in eval mode
-# arr, mask: [batch, time, variable]; time: [time, batch]
+# model: Model(..., device=...) built on the device it runs on, with TRACE_HEADS
+#        and TRACE_LAYERS set as in training, checkpoint loaded, in eval mode
+# arr, mask: [batch, time, variable], unobserved entries of arr set to 0
+# time: [time, batch]
 C, bias, logit = exact_decomposition(model, arr, mask, time)
 reconstructed_logit = C.sum(dim=(1, 2)) + bias
 probability = logit.sigmoid()
@@ -152,7 +155,8 @@ probability = logit.sigmoid()
 `C[b, t, k]` is the signed contribution of the measurement of variable `k` at
 time `t` to the logit. It already includes the input value: **do not multiply
 it by the input again**. Positive contributions raise the logit and negative
-ones lower it. `C` is zero wherever nothing was measured.
+ones lower it. `C` is zero wherever nothing was measured (the loader stores
+unobserved entries as zero).
 `target='imputed'` keeps the credit on the imputed input instead; the total is
 the same.
 
