@@ -112,14 +112,8 @@ the preset of the launcher.
   computes them on the training split only and applies them to every patient.
 - **P19 label.** The target is the maximum `SepsisLabel` over a patient's rows,
   and the input is restricted to the first 48 hours.
-- **Time units.** P12 timestamps are stored in minutes, P19 and MIMIC-III
-  timestamps in hours, and `prepare_batch` divides all of them by 60. The
-  scaling cancels in the max-normalized gaps of the decay imputation.
-- **Imputation gaps** are divided by their maximum over the batch.
 - **Reconstruction loss** is the mean squared error on the observed entries
   divided by the mask mean.
-- **Whole-record model.** GroupNorm pools over the complete sequence and the
-  temporal attention reads the whole record.
 
 ## Validation
 
